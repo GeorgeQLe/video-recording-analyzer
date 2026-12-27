@@ -1,4 +1,4 @@
-# recordings-tooling
+# Video recording analyzer
 
 Local, no-cloud pipeline to **transcribe**, **OCR-narrate**, and build a **reverse script**
 for screen recordings.
@@ -16,7 +16,7 @@ nothing is ever uploaded.
 ## One-time setup (per machine)
 
 ```bash
-git clone <your-repo-url> recordings-tooling
+git clone https://github.com/GeorgeQLe/video-recording-analyzer.git recordings-tooling
 cd recordings-tooling
 bash setup.sh        # installs ffmpeg, tesseract, venv, GPU libs (idempotent)
 ```
@@ -24,6 +24,26 @@ bash setup.sh        # installs ffmpeg, tesseract, venv, GPU libs (idempotent)
 `setup.sh` reuses a system `ffmpeg`/`tesseract` if found on `PATH`; otherwise it does the
 no-sudo install (Ubuntu/x86_64). On CPU-only machines the GPU libs are skipped and the
 pipeline falls back to CPU automatically.
+
+## Screen-only recordings and macOS
+
+Install FFmpeg (including ffprobe) and Tesseract with English data on your PATH
+before setup on macOS. If the mount type cannot be detected, processing reads
+the original file in place. For CPU transcription use `--device cpu --compute-type int8`.
+
+A recording without audio skips Whisper and produces empty transcript files.
+OCR and the combined script still run. A failed OCR process reports the frame
+and error. Batch commands finish the remaining videos and exit nonzero on failure.
+
+```bash
+./transcribe run --file /path/to/demo.mp4 --ocr-interval 10
+./transcribe sample --file /path/to/demo.mp4 --target 0.9
+./transcribe reocr --file /path/to/demo.mp4 --ocr-interval 5
+```
+
+Use `sample` to estimate the longest interval that meets the coverage target.
+Use `reocr` to reuse an existing transcript while changing OCR settings.
+Run the offline tests with `venv/bin/python -m unittest discover -s tests`.
 
 ## Point it at your recordings
 

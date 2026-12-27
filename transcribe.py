@@ -35,6 +35,8 @@ OUTPUT_ROOT = PROJ / "output"
 def _tool(name: str) -> str:
     """Prefer the locally-installed bin/<name>; else fall back to one on PATH."""
     local = PROJ / "bin" / name
+    if name == "tesseract" and not (PROJ / "opt/tesseract/usr/bin/tesseract").is_file():
+        return name
     return str(local) if local.exists() else name
 
 
@@ -50,7 +52,7 @@ def hhmmss(seconds: float) -> str:
 
 
 def srt_time(seconds: float) -> str:
-    ms = int(round(seconds * 1000))
+    ms = round(seconds * 1000)
     h, ms = divmod(ms, 3600_000)
     m, ms = divmod(ms, 60_000)
     s, ms = divmod(ms, 1000)
@@ -58,7 +60,7 @@ def srt_time(seconds: float) -> str:
 
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, text=True, capture_output=True, **kw)
+    return subprocess.run(cmd, text=True, capture_output=True, check=False, **kw)
 
 
 def human_size(n: int) -> str:
@@ -78,7 +80,10 @@ def is_slow_mount(path: Path) -> bool:
     """True if `path` lives on a filesystem where ffmpeg's seek-heavy decode
     pays a big latency tax (e.g. the WSL /mnt 9p bridge). Best-effort: returns
     False if the filesystem type can't be determined."""
-    cp = run(["findmnt", "-no", "FSTYPE", "--target", str(path)])
+    try:
+        cp = run(["findmnt", "-no", "FSTYPE", "--target", str(path)])
+    except OSError:
+        return False
     if cp.returncode != 0:
         return False
     return cp.stdout.strip() in _SLOW_FS
@@ -108,10 +113,11 @@ def ffprobe_meta(path: Path) -> dict:
     try:
         num, den = fps.split("/")
         fps_val = round(float(num) / float(den), 2) if float(den) else None
-    except Exception:
+    except (ValueError, AttributeError):
         fps_val = None
     dur = float(data.get("format", {}).get("duration", 0) or 0)
     return {
+        "has_audio": any(s.get("codec_type") == "audio" for s in data.get("streams", [])),
         "duration_sec": dur,
         "duration_hms": hhmmss(dur),
         "width": v.get("width"),
@@ -150,7 +156,7 @@ def load_model(model: str, device: str, compute_type: str):
 def transcribe_audio(model, wav: Path, language: str | None):
     segments, info = model.transcribe(
         str(wav), language=language, vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=500),
+        vad_parameters={"min_silence_duration_ms": 500},
     )
     out = []
     for seg in segments:
@@ -301,7 +307,7 @@ def ocr_frame(frame: Path, td: Path, psm: int = 3) -> list[str]:
     pp = preprocess_frame(frame, td)
     cp = run([TESSERACT, str(pp), "stdout", "--psm", str(psm), "--oem", "1"])
     if cp.returncode != 0:
-        return []
+        raise RuntimeError(f"Tesseract failed on {frame.name} (exit {cp.returncode}): {cp.stderr.strip()}")
     return clean_ocr_lines(cp.stdout)
 
 
@@ -354,8 +360,8 @@ def build_script(segs: list[dict], events: list[dict], meta: dict,
 
     out = [f"# Reverse script — {name}",
            "",
-           f"- Duration: **{meta.get('duration_hms','?')}**  ·  "
-           f"{meta.get('width','?')}×{meta.get('height','?')} @ {meta.get('fps','?')}fps",
+           (f"- Duration: **{meta.get('duration_hms','?')}**  ·  "
+           f"{meta.get('width','?')}×{meta.get('height','?')} @ {meta.get('fps','?')}fps"),
            "- 🗣 = spoken (audio transcript)  ·  🖥 = on screen (OCR)",
            ""]
     cur_min = None
@@ -384,6 +390,8 @@ def process_video(src: Path, root: Path, args, model_holder: dict) -> None:
     t0 = datetime.now()
     print(f"\n▶ {project}/{stem}")
     meta = ffprobe_meta(src)
+    if "error" in meta:
+        raise RuntimeError(f"ffprobe failed: {meta['error']}")
     (outdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"  duration {meta.get('duration_hms','?')} · {meta.get('width')}x{meta.get('height')}")
 
@@ -392,19 +400,23 @@ def process_video(src: Path, root: Path, args, model_holder: dict) -> None:
         media = stage_source(src, Path(td), enabled=args.stage)
 
         # --- audio + transcript
-        wav = Path(td) / "audio.wav"
-        print("  [1/3] extracting audio + transcribing…")
-        extract_audio(media, wav)
-        if "model" not in model_holder:
-            model_holder["model"], model_holder["device"] = load_model(
-                args.model, args.device, args.compute_type)
-        lang = args.language
-        if lang is None and args.model.endswith(".en"):
-            lang = "en"
-        segs, info = transcribe_audio(model_holder["model"], wav, lang)
+        if meta["has_audio"]:
+            wav = Path(td) / "audio.wav"
+            print("  [1/3] extracting audio + transcribing…")
+            extract_audio(media, wav)
+            if "model" not in model_holder:
+                model_holder["model"], model_holder["device"] = load_model(
+                    args.model, args.device, args.compute_type)
+            lang = args.language
+            if lang is None and args.model.endswith(".en"):
+                lang = "en"
+            segs, info = transcribe_audio(model_holder["model"], wav, lang)
+            print(f"        {len(segs)} segments (lang={getattr(info, 'language', '?')})")
+        else:
+            print("  [1/3] no audio stream, continuing with screen OCR")
+            segs = []
         write_srt(segs, outdir / "transcript.srt")
         write_txt(segs, outdir / "transcript.txt")
-        print(f"        {len(segs)} segments (lang={getattr(info,'language','?')})")
 
         # --- scene frames + OCR narration
         print("  [2/3] scene-change frames + OCR…")
@@ -466,11 +478,15 @@ def cmd_run(args) -> None:
         return
     print(f"processing {len(vids)} file(s) · model={args.model} device={args.device}")
     model_holder: dict = {}
+    failed = False
     for v in vids:
         try:
             process_video(v, root, args, model_holder)
         except Exception as e:  # noqa: BLE001
-            print(f"  ✗ ERROR on {v.name}: {e}")
+            failed = True
+            print(f"  ✗ ERROR on {v.name}: {e}", file=sys.stderr)
+    if failed:
+        raise SystemExit(1)
 
 
 def reprocess_ocr(src: Path, root: Path, args) -> None:
@@ -511,11 +527,15 @@ def cmd_reocr(args) -> None:
         print("no .mp4 files found")
         return
     print(f"re-OCR {len(vids)} file(s) (reusing existing transcripts)")
+    failed = False
     for v in vids:
         try:
             reprocess_ocr(v, root, args)
         except Exception as e:  # noqa: BLE001
-            print(f"  ✗ ERROR on {v.name}: {e}")
+            failed = True
+            print(f"  ✗ ERROR on {v.name}: {e}", file=sys.stderr)
+    if failed:
+        raise SystemExit(1)
 
 
 def _norm_lines(lines: list[str]) -> set[str]:
@@ -528,7 +548,7 @@ def _norm_lines(lines: list[str]) -> set[str]:
 def analyze_interval(src: Path, root: Path, args, candidates: list[int]) -> None:
     """Densely OCR a file at a fine base cadence, then report how much unique
     on-screen text each candidate interval would capture vs the dense baseline.
-    Picks the optimal interval = smallest one still capturing ≥ target coverage."""
+    Picks the optimal interval = largest one still capturing ≥ target coverage."""
     project = project_for(src, root)
     meta = ffprobe_meta(src)
     dur = meta.get("duration_sec", 0.0) or 0.0
@@ -574,7 +594,7 @@ def analyze_interval(src: Path, root: Path, args, candidates: list[int]) -> None
             print(f"    {c:>7}s {len(picked):>7} {len(captured):>11} "
                   f"{cov:>8.0%} {len(captured)/max(len(picked),1):>12.1f}")
 
-        # optimal = smallest interval still ≥ target coverage
+        # optimal = largest interval still ≥ target coverage
         ok = [r for r in rows if r[3] >= args.target]
         best = ok[-1] if ok else rows[0]
         print(f"\n  → optimal ≈ {best[0]}s "
@@ -591,11 +611,15 @@ def cmd_sample(args) -> None:
     candidates = sorted({int(x) for x in args.candidates.split(",") if x.strip()})
     print(f"interval analysis on {len(vids)} file(s) · "
           f"candidates={candidates}s · target≥{args.target:.0%}")
+    failed = False
     for v in vids:
         try:
             analyze_interval(v, root, args, candidates)
         except Exception as e:  # noqa: BLE001
-            print(f"  ✗ ERROR on {v.name}: {e}")
+            failed = True
+            print(f"  ✗ ERROR on {v.name}: {e}", file=sys.stderr)
+    if failed:
+        raise SystemExit(1)
 
 
 def main() -> None:
