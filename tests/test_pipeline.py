@@ -10,6 +10,33 @@ import transcribe as app
 
 
 class PipelineTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "needs Bash")
+    def test_launcher_resolves_relative_and_absolute_symlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            project = root / "project with spaces"
+            (project / "venv/bin").mkdir(parents=True)
+            launcher = project / "transcribe"
+            shutil.copyfile(Path(app.__file__).with_name("transcribe"), launcher)
+            (project / "env.sh").write_text("export LAUNCHER_FIXTURE=loaded\n")
+            python = project / "venv/bin/python"
+            python.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$LAUNCHER_FIXTURE\" \"$@\"\n"
+            )
+            python.chmod(0o755)
+            (root / "links").mkdir()
+            (root / "links/actual").symlink_to(launcher)
+            (root / "bin").mkdir()
+            (root / "bin/analyze").symlink_to("../links/actual")
+            result = subprocess.run(
+                ["bash", "bin/analyze", "list", "--root", "my videos"],
+                cwd=root, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(
+                result.stdout.splitlines(),
+                ["loaded", str(project / "transcribe.py"), "list", "--root", "my videos"],
+            )
+
     def test_no_findmnt(self):
         with patch.object(app, "run", side_effect=FileNotFoundError):
             self.assertFalse(app.is_slow_mount(Path("example.mp4")))
