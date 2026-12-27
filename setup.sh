@@ -33,10 +33,9 @@ fi
 
 echo "==> tesseract"
 # bin/tesseract is a committed wrapper; if a system tesseract exists, prefer it and
-# neutralize the wrapper so transcribe.py's PATH fallback picks the system binary.
+# keep the wrapper available for a later local install.
 if command -v tesseract >/dev/null 2>&1 && [ ! -d opt/tesseract/usr/bin ]; then
   echo "  using system tesseract: $(command -v tesseract)"
-  rm -f bin/tesseract
 elif [ "$OS" = "Linux" ] && [ "$ARCH" = "x86_64" ]; then
   # no-sudo install: core + english data + runtime libs + transitive image libs
   dl "$UBU_UNI/t/tesseract/tesseract-ocr_4.1.1-2.1build1_amd64.deb"                tesseract-ocr.deb
@@ -57,14 +56,14 @@ elif [ "$OS" = "Linux" ] && [ "$ARCH" = "x86_64" ]; then
 else
   echo "  ERROR: no system tesseract and no no-sudo build for $OS/$ARCH — install tesseract-ocr." >&2
 fi
-{ [ -x bin/tesseract ] && bin/tesseract --version || tesseract --version; } 2>&1 | head -1
+{ [ -x opt/tesseract/usr/bin/tesseract ] && bin/tesseract --version || tesseract --version; } 2>&1 | head -1
 
 echo "==> python venv + faster-whisper (GPU)"
 if [ ! -x venv/bin/python ]; then
   python3 -m pip install --user -q virtualenv
   python3 -m virtualenv -q venv
 fi
-venv/bin/pip install -q faster-whisper Pillow
+venv/bin/pip install -q faster-whisper Pillow numpy
 # GPU runtime libs (CUDA 12 / cuDNN 9) — best-effort; CPU-only machines just skip these.
 venv/bin/pip install -q nvidia-cublas-cu12 nvidia-cudnn-cu12 \
   || echo "  (no NVIDIA CUDA wheels installed — will run on CPU)"
